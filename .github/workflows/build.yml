@@ -1,0 +1,497 @@
+
+name: AAC v2 Converter - Full Android Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            git make gcc g++ autoconf automake \
+            libtool pkg-config nasm yasm cmake \
+            gettext autopoint libssl-dev
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK
+        run: |
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      # Create Android project
+      - name: Generate Android project
+        shell: bash
+        run: |
+          mkdir -p app/src/main/java/com/aacv2/converter
+          mkdir -p app/src/main/assets
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "AACv2Converter"
+          include(":app")
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.aacv2.converter'
+              compileSdk 35
+
+              defaultConfig {
+                  applicationId 'com.aacv2.converter'
+                  minSdk 26
+                  targetSdk 28
+                  versionCode 1
+                  versionName '1.0'
+                  ndk {
+                      abiFilters 'arm64-v8a'
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="AAC v2 Converter"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar"
+                  android:allowBackup="false">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/aacv2/converter/MainActivity.java <<'EOF'
+          package com.aacv2.converter;
+
+          import android.app.*;
+          import android.os.*;
+          import android.content.*;
+          import android.net.Uri;
+          import android.view.*;
+          import android.widget.*;
+          import java.io.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+
+              TextView status, bitrateText, sizeText;
+              SeekBar bitrate;
+              Button select, convert;
+              Uri inputUri;
+              int kbps = 24;
+              File inputFile, outputFile;
+
+              static final int PICK_AUDIO = 100;
+              static final int SAVE_AUDIO = 101;
+
+              public void onCreate(Bundle b) {
+                  super.onCreate(b);
+
+                  LinearLayout layout = new LinearLayout(this);
+                  layout.setOrientation(1);
+                  layout.setPadding(24, 30, 24, 24);
+
+                  TextView title = new TextView(this);
+                  title.setText("AAC v2 Audio Converter");
+                  title.setTextSize(25);
+                  layout.addView(title);
+
+                  TextView info = new TextView(this);
+                  info.setText(
+                      "Software encoding\n" +
+                      "HE-AAC v2 / FDK-AAC\n" +
+                      "Output: M4A\nARM64"
+                  );
+                  info.setTextSize(16);
+                  layout.addView(info);
+
+                  select = new Button(this);
+                  select.setText("Select audio file");
+                  layout.addView(select);
+
+                  select.setOnClickListener(v -> {
+                      Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                      i.setType("audio/*");
+                      i.addCategory(Intent.CATEGORY_OPENABLE);
+                      startActivityForResult(i, PICK_AUDIO);
+                  });
+
+                  bitrateText = new TextView(this);
+                  bitrateText.setText("Bitrate: 24 kbps");
+                  bitrateText.setTextSize(18);
+                  layout.addView(bitrateText);
+
+                  bitrate = new SeekBar(this);
+                  bitrate.setMax(40);
+                  bitrate.setProgress(16);
+                  layout.addView(bitrate);
+
+                  bitrate.setOnSeekBarChangeListener(
+                      new SeekBar.OnSeekBarChangeListener() {
+                          public void onProgressChanged(
+                              SeekBar s, int p, boolean u) {
+                              kbps = p + 8;
+                              bitrateText.setText(
+                                  "Bitrate: " + kbps + " kbps");
+                          }
+                          public void onStartTrackingTouch(SeekBar s) {}
+                          public void onStopTrackingTouch(SeekBar s) {}
+                      });
+
+                  convert = new Button(this);
+                  convert.setText("Convert to HE-AAC v2");
+                  layout.addView(convert);
+
+                  status = new TextView(this);
+                  status.setText("Select an audio file to begin.");
+                  status.setTextSize(15);
+                  layout.addView(status);
+
+                  sizeText = new TextView(this);
+                  layout.addView(sizeText);
+
+                  convert.setOnClickListener(v -> startConversion());
+
+                  setContentView(layout);
+              }
+
+              protected void onActivityResult(
+                  int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+
+                  if (resultCode != RESULT_OK || data == null) return;
+
+                  if (requestCode == PICK_AUDIO) {
+                      inputUri = data.getData();
+                      status.setText("Audio selected: " + inputUri);
+                  }
+
+                  if (requestCode == SAVE_AUDIO) {
+                      Uri destination = data.getData();
+                      new Thread(() -> {
+                          try {
+                              copyFile(outputFile,
+                                  getContentResolver().openOutputStream(destination));
+                              runOnUiThread(() -> {
+                                  status.setText("Conversion completed!");
+                                  sizeText.setText(
+                                      "Output size: " +
+                                      outputFile.length() / 1024 + " KB");
+                              });
+                          } catch (Exception e) {
+                              showError(e.toString());
+                          }
+                      }).start();
+                  }
+              }
+
+              void startConversion() {
+                  if (inputUri == null) {
+                      status.setText("Please select an audio file.");
+                      return;
+                  }
+
+                  convert.setEnabled(false);
+                  status.setText("Preparing software encoder...");
+
+                  new Thread(() -> {
+                      try {
+                          inputFile = new File(getCacheDir(), "input_audio");
+                          outputFile = new File(
+                              getCacheDir(), "converted.m4a");
+
+                          try (InputStream in =
+                              getContentResolver().openInputStream(inputUri);
+                              OutputStream out =
+                              new FileOutputStream(inputFile)) {
+                              byte[] buffer = new byte[65536];
+                              int n;
+                              while ((n = in.read(buffer)) != -1)
+                                  out.write(buffer, 0, n);
+                          }
+
+                          File ffmpeg = new File(
+                              getFilesDir(), "ffmpeg");
+
+                          if (!ffmpeg.exists()) {
+                              try (InputStream in =
+                                  getAssets().open("ffmpeg-arm64");
+                                  OutputStream out =
+                                  new FileOutputStream(ffmpeg)) {
+                                  byte[] buffer = new byte[65536];
+                                  int n;
+                                  while ((n = in.read(buffer)) != -1)
+                                      out.write(buffer, 0, n);
+                              }
+                              ffmpeg.setExecutable(true);
+                          }
+
+                          String[] command = {
+                              ffmpeg.getAbsolutePath(),
+                              "-y",
+                              "-hide_banner",
+                              "-i", inputFile.getAbsolutePath(),
+                              "-map", "0:a:0",
+                              "-vn",
+                              "-c:a", "libfdk_aac",
+                              "-profile:a", "aac_he_v2",
+                              "-b:a", kbps + "k",
+                              "-ar", "48000",
+                              "-ac", "2",
+                              "-f", "ipod",
+                              outputFile.getAbsolutePath()
+                          };
+
+                          Process process =
+                              new ProcessBuilder(command)
+                              .redirectErrorStream(true)
+                              .start();
+
+                          StringBuilder log = new StringBuilder();
+                          try (BufferedReader reader =
+                              new BufferedReader(new InputStreamReader(
+                                  process.getInputStream()))) {
+                              String line;
+                              while ((line = reader.readLine()) != null)
+                                  log.append(line).append("\n");
+                          }
+
+                          int result = process.waitFor();
+
+                          if (result != 0 || !outputFile.exists()
+                              || outputFile.length() == 0) {
+                              throw new Exception(
+                                  "Encoder failed:\n" + log);
+                          }
+
+                          runOnUiThread(() -> {
+                              convert.setEnabled(true);
+                              status.setText("Choose where to save M4A.");
+                              sizeText.setText(
+                                  "Input: " + inputFile.length()/1024 +
+                                  " KB\nOutput: " +
+                                  outputFile.length()/1024 + " KB");
+                              Intent save = new Intent(
+                                  Intent.ACTION_CREATE_DOCUMENT);
+                              save.setType("audio/mp4");
+                              save.putExtra(
+                                  Intent.EXTRA_TITLE, "AACv2_output.m4a");
+                              startActivityForResult(save, SAVE_AUDIO);
+                          });
+
+                      } catch (Exception e) {
+                          showError(e.toString());
+                      }
+                  }).start();
+              }
+
+              void copyFile(File file, OutputStream out)
+                  throws IOException {
+                  if (out == null) throw new IOException("Cannot save file");
+                  try (InputStream in = new FileInputStream(file);
+                       OutputStream output = out) {
+                      byte[] buffer = new byte[65536];
+                      int n;
+                      while ((n = in.read(buffer)) != -1)
+                          output.write(buffer, 0, n);
+                  }
+              }
+
+              void showError(String message) {
+                  runOnUiThread(() -> {
+                      convert.setEnabled(true);
+                      status.setText("Error: " + message);
+                  });
+              }
+          }
+          EOF
+
+      # Build FDK-AAC for Android ARM64
+      - name: Build FDK-AAC
+        shell: bash
+        run: |
+          set -eux
+
+          export NDK="$ANDROID_HOME/ndk/27.2.12479018"
+          export TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          export API=26
+          export SYSROOT="$TOOLCHAIN/sysroot"
+
+          export CC="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang"
+          export CXX="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang++"
+          export AR="$TOOLCHAIN/bin/llvm-ar"
+          export RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
+          export STRIP="$TOOLCHAIN/bin/llvm-strip"
+
+          git clone --depth 1 --branch v2.0.3 \
+            https://github.com/mstorsjo/fdk-aac.git fdk-aac
+
+          cd fdk-aac
+
+          autoreconf -fiv
+
+          ./configure \
+            --host=aarch64-linux-android \
+            --prefix="$GITHUB_WORKSPACE/fdk-install" \
+            --enable-static \
+            --disable-shared \
+            --with-pic \
+            CC="$CC" \
+            CXX="$CXX" \
+            AR="$AR" \
+            RANLIB="$RANLIB"
+
+          make -j2
+          make install
+
+      # Build FFmpeg with FDK-AAC
+      - name: Build FFmpeg ARM64
+        shell: bash
+        run: |
+          set -eux
+
+          export NDK="$ANDROID_HOME/ndk/27.2.12479018"
+          export TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          export API=26
+
+          export CC="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang"
+          export CXX="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang++"
+          export AR="$TOOLCHAIN/bin/llvm-ar"
+          export NM="$TOOLCHAIN/bin/llvm-nm"
+          export STRIP="$TOOLCHAIN/bin/llvm-strip"
+
+          git clone --depth 1 --branch n7.1.1 \
+            https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
+
+          cd ffmpeg-src
+
+          export PKG_CONFIG_PATH="$GITHUB_WORKSPACE/fdk-install/lib/pkgconfig"
+          export PKG_CONFIG_LIBDIR="$PKG_CONFIG_PATH"
+
+          ./configure \
+            --prefix="$PWD/install" \
+            --target-os=android \
+            --arch=aarch64 \
+            --cpu=armv8-a \
+            --cc="$CC" \
+            --cxx="$CXX" \
+            --ar="$AR" \
+            --nm="$NM" \
+            --strip="$STRIP" \
+            --enable-cross-compile \
+            --enable-static \
+            --disable-shared \
+            --enable-pic \
+            --disable-debug \
+            --disable-doc \
+            --disable-network \
+            --disable-programs \
+            --enable-ffmpeg \
+            --enable-avcodec \
+            --enable-avformat \
+            --enable-avutil \
+            --enable-swresample \
+            --enable-demuxers \
+            --enable-decoders \
+            --enable-parsers \
+            --enable-protocol=file,pipe \
+            --enable-muxer=ipod \
+            --enable-encoder=libfdk_aac \
+            --enable-filter=aresample \
+            --enable-avfilter \
+            --enable-libfdk-aac \
+            --enable-nonfree \
+            --disable-asm \
+            --disable-ffplay \
+            --disable-ffprobe \
+            --disable-avdevice \
+            --disable-postproc \
+            --extra-cflags="-I$GITHUB_WORKSPACE/fdk-install/include" \
+            --extra-ldflags="-L$GITHUB_WORKSPACE/fdk-install/lib"
+
+          make -j2
+          mkdir -p "$GITHUB_WORKSPACE/app/src/main/assets"
+
+          cp ffmpeg "$GITHUB_WORKSPACE/app/src/main/assets/ffmpeg-arm64"
+          "$STRIP" "$GITHUB_WORKSPACE/app/src/main/assets/ffmpeg-arm64"
+
+      # Build Android APK
+      - name: Build APK
+        run: |
+          gradle --no-daemon clean assembleDebug
+
+      - name: Verify APK
+        run: |
+          test -s app/build/outputs/apk/debug/app-debug.apk
+          ls -lh app/build/outputs/apk/debug/app-debug.apk
+
+      # Upload final APK
+      - name: Upload AAC v2 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: AACv2Converter-Snapdragon865
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
